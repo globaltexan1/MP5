@@ -367,6 +367,13 @@ The settings start as the game itself is, in full screen. Change them in PC Sett
                 if p.is_file():
                     z.write(p, Path("Mario Party 5") / p.relative_to(FOLDER))
         print(f"zip: {zip_path} {zip_path.stat().st_size / 2**20:.0f} MB ({time.time() - t:.0f} s)")
+        # Only the newest release stays on this PC (user, 2026-12-02): earlier zips are on GitHub,
+        # and the unpacked folder was only the zip's source.
+        for old in OUT.glob("MarioParty5-PC-*.zip"):
+            if old != zip_path:
+                old.unlink()
+                print(f"removed older {old.name}")
+        shutil.rmtree(FOLDER, ignore_errors=True)
 
 
 if __name__ == "__main__":

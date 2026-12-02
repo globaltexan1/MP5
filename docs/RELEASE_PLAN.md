@@ -178,8 +178,14 @@ Players get an update only from a new **release**; pushing code alone changes no
    commit, `git push`.
 5. `gh release create v<version> build/release/MarioParty5-PC-<version>.zip --repo
    globaltexan1/MP5 --title ... --notes ...` (the notes show in PC Settings > Updates).
+6. Clean up this PC (user, 2026-12-02: no extra copies of updates kept): package_release.py
+   already keeps only the newest zip in build/release and deletes the unpacked folder; delete any
+   test installs made for this update (build/*-test folders such as portable-test, clean-test,
+   github-test, job-test, each 1-2 GB) once the release is published.
 Every player's game sees it at its next start (or "Check for updates"), downloads the zip,
 closes, replaces its files (never user/ or game-data/), rebuilds with the new kit and starts.
+It deletes the downloaded zip and update/new after replacing, and empties update/old at the
+next start, so a player's folder holds one copy of the game.
 
 ## Open questions
 - Disc formats to accept: .iso/.gcm first; .rvz needs a decoder (zstd/lzma) in the runtime.

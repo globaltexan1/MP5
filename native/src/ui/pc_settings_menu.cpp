@@ -110,6 +110,23 @@ uint16_t g_previous_buttons = 0;
 int g_held_direction = 0;  // -1 up, 1 down, -2 left, 2 right, 0 none
 std::chrono::steady_clock::time_point g_repeat_at;
 
+// The menu's own PC keys, whatever the GameCube controls are bound to: arrows move, Enter or
+// Space chooses, Esc or Backspace goes back, Tab / Shift+Tab or Page Up / Page Down switch tabs.
+enum MenuKey : uint8_t { MENU_KEY_CHOOSE = 1, MENU_KEY_BACK = 2, MENU_KEY_TAB_PREV = 4, MENU_KEY_TAB_NEXT = 8 };
+uint8_t g_previous_keys = 0;
+
+// What the mouse can point at, as the menu was last drawn (screen pixels). A later entry lies on
+// top of an earlier one (a value's arrows over its row).
+enum class HitKind { TAB, ROW, ROW_LEFT, ROW_RIGHT, TAB_PREV, TAB_NEXT, SCROLL_UP, SCROLL_DOWN, BACK, CLOSE, DIALOG_CHOICE };
+struct Hit {
+    ImVec2 min, max;
+    HitKind kind;
+    int index;
+};
+std::vector<Hit> g_hits;
+float g_wheel = 0.0f;  // wheel turns not yet used (touchpads send fractions)
+int g_first_row = 0;   // the list's first visible row
+
 // Typing in the menu (Online tab: your name, a friend's code). While it is on, the keyboard types
 // and the menu takes no controller input (the keyboard also plays the controller).
 enum class TextFor { NONE, NAME, FRIEND_CODE };
@@ -139,6 +156,7 @@ void end_typing(bool keep) {
     g_text = {};
     SDL_StopTextInput(aurora_get_window());
     g_previous_buttons = 0xFFFF;  // what is held now is not a press
+    g_previous_keys = 0xFF;
 }
 
 ImFont* g_text_font = nullptr;
@@ -916,6 +934,11 @@ Canvas make_canvas() {
     return c;
 }
 
+// Remembers a box (design units) the mouse can point at.
+void hit(const Canvas& c, float x0, float y0, float x1, float y1, HitKind kind, int index = 0) {
+    g_hits.push_back({c.P(x0, y0), c.P(x1, y1), kind, index});
+}
+
 // Splits `text` into lines no wider than `width` design units.
 std::vector<std::string> wrap(const Canvas& c, const std::string& text, float size, float width) {
     std::vector<std::string> lines(1);
@@ -951,6 +974,7 @@ void draw_dialog() {
     for (int i = 0; i < 2; ++i) {
         const float y = 670.0f + i * 90.0f;
         const bool sel = i == g_dialog.choice;
+        hit(c, 520, y - 4, 1080, y + 60, HitKind::DIALOG_CHOICE, i);
         if (sel) {
             Glow(c, 520, y - 4, 1080, y + 60, 14, 120);
             GradientRounded(c, 520, y - 4, 1080, y + 60, 14, Rgba(150, 105, 235, 235), Rgba(105, 62, 195, 235));
@@ -967,6 +991,7 @@ void draw_dialog() {
 }
 
 void draw_menu() {
+    g_hits.clear();
     if (g_dialog.active) {
         draw_dialog();
         return;
@@ -982,6 +1007,7 @@ void draw_menu() {
         const float y = 200.0f + i * 92.0f;
         const bool sel = i == g_tab;
         const float shift = style2() && sel ? 14.0f : 0.0f;  // the chosen tab steps out
+        hit(c, 60, y, 434, y + 76, HitKind::TAB, i);
         if (style2() && sel) Glow(c, 60 + shift, y, 420 + shift, y + 76, 12, 150);
         BlueStarPanel(c, 60 + shift, y, 420 + shift, y + 76, sel);
         const ImU32 tab_text = sel ? Rgba(255, 240, 120) : style2() ? Rgba(210, 220, 255) : Rgba(255, 255, 255);
@@ -993,19 +1019,28 @@ void draw_menu() {
     Text(c, g_bold_font, 46, 500, 226, tab_name(current_tab()), Rgba(255, 255, 255));
     PadButton(c, 1010, 226, 18, Rgba(200, 200, 200), "L", Rgba(60, 60, 60));
     PadButton(c, 1055, 226, 18, Rgba(200, 200, 200), "R", Rgba(60, 60, 60));
+    hit(c, 988, 204, 1032, 248, HitKind::TAB_PREV);
+    hit(c, 1033, 204, 1077, 248, HitKind::TAB_NEXT);
 
     PurpleWindow(c, 470, 278, 1540, 900);
     const std::vector<Row> rows = build_rows(current_tab());
     const int sel_row = rows.empty() ? -1 : std::clamp(g_row, 0, static_cast<int>(rows.size()) - 1);
-    // Nine rows show at a time; the list scrolls to keep the chosen one in view.
+    // Nine rows show at a time; the list scrolls only as far as it must to keep the chosen one in
+    // view (re-centring would move rows under a still mouse pointer, which then chooses another).
     constexpr int VISIBLE_ROWS = 9;
     const int row_count = static_cast<int>(rows.size());
-    const int first_row = std::clamp(sel_row - VISIBLE_ROWS / 2, 0, std::max(0, row_count - VISIBLE_ROWS));
+    if (sel_row >= 0 && sel_row < g_first_row) g_first_row = sel_row;
+    if (sel_row >= g_first_row + VISIBLE_ROWS) g_first_row = sel_row - VISIBLE_ROWS + 1;
+    if (sel_row == 1 && rows[0].header) g_first_row = 0;  // show the first section's title
+    g_first_row = std::clamp(g_first_row, 0, std::max(0, row_count - VISIBLE_ROWS));
+    const int first_row = g_first_row;
     if (first_row > 0) {
         c.dl->AddTriangleFilled(c.P(1005, 298), c.P(1035, 298), c.P(1020, 284), Rgba(255, 225, 80));
+        hit(c, 985, 276, 1055, 306, HitKind::SCROLL_UP);
     }
     if (first_row + VISIBLE_ROWS < row_count) {
         c.dl->AddTriangleFilled(c.P(1005, 880), c.P(1035, 880), c.P(1020, 894), Rgba(255, 225, 80));
+        hit(c, 985, 872, 1055, 902, HitKind::SCROLL_DOWN);
     }
     for (int i = first_row; i < row_count && i < first_row + VISIBLE_ROWS; ++i) {
         const Row& row = rows[i];
@@ -1018,6 +1053,7 @@ void draw_menu() {
             c.dl->AddLine(c.P(end, y + 28), c.P(1505, y + 28), Rgba(255, 214, 80, 90), 2 * c.s);
             continue;
         }
+        hit(c, 500, y - 4, 1510, y + 54, HitKind::ROW, i);
         if (style2() && !sel && ((i - first_row) % 2) == 1) {
             c.dl->AddRectFilled(c.P(500, y - 2), c.P(1510, y + 50), Rgba(255, 255, 255, 10), 10 * c.s);
         }
@@ -1058,6 +1094,8 @@ void draw_menu() {
             c.dl->AddTriangleFilled(c.P(1470, y + 12), c.P(1470, y + 36), c.P(1488, y + 24), vc);
             const float ax = 1448 - w - 20;
             c.dl->AddTriangleFilled(c.P(ax, y + 12), c.P(ax, y + 36), c.P(ax - 18, y + 24), vc);
+            hit(c, ax - 34, y - 4, ax + 10, y + 52, HitKind::ROW_LEFT, i);
+            hit(c, 1458, y - 4, 1510, y + 52, HitKind::ROW_RIGHT, i);
             Text(c, g_text_font, value_size, 1448, y + 24, value.c_str(), vc, 2);
         } else {
             Text(c, g_text_font, value_size, 1478, y + 24, value.c_str(), vc, 2);
@@ -1084,15 +1122,22 @@ void draw_menu() {
     x += 30 + TextWidth(c, g_text_font, 32, "Change") + 56;
     PadButton(c, x, hy, 22, Rgba(210, 40, 40), "B", Rgba(255, 255, 255));
     Text(c, g_text_font, 32, x + 30, hy, "Back", Rgba(255, 255, 255));
+    hit(c, x - 26, hy - 26, x + 30 + TextWidth(c, g_text_font, 32, "Back") + 8, hy + 26, HitKind::BACK);
     x += 30 + TextWidth(c, g_text_font, 32, "Back") + 56;
     PadButton(c, x, hy, 22, Rgba(200, 200, 200), "L", Rgba(60, 60, 60));
     PadButton(c, x + 50, hy, 22, Rgba(200, 200, 200), "R", Rgba(60, 60, 60));
+    hit(c, x - 26, hy - 26, x + 24, hy + 26, HitKind::TAB_PREV);
+    hit(c, x + 25, hy - 26, x + 76, hy + 26, HitKind::TAB_NEXT);
     Text(c, g_text_font, 32, x + 80, hy, "Switch tab", Rgba(255, 255, 255));
     x += 80 + TextWidth(c, g_text_font, 32, "Switch tab") + 56;
-    x += StartButton(c, x - 24, hy) - 8;
+    const float start_x = x - 24;
+    x += StartButton(c, start_x, hy) - 8;
     Text(c, g_text_font, 32, x, hy, "Return to game", Rgba(255, 255, 255));
+    hit(c, start_x - 4, hy - 26, x + TextWidth(c, g_text_font, 32, "Return to game") + 8, hy + 26, HitKind::CLOSE);
     const std::string opens = bindings::key_text(bindings::HOTKEY_MENU) + " or Z + Start opens this menu";
     Text(c, g_text_font, 24, 1540, 1170, opens.c_str(), Rgba(200, 190, 230), 2);
+    Text(c, g_text_font, 24, 60, 1170, "Keyboard: arrows, Enter choose, Esc back, Tab switch tab   Mouse: point and click",
+         Rgba(200, 190, 230));
 }
 
 // ---------------------------------------------------------------- input
@@ -1144,35 +1189,154 @@ void back() {
     }
 }
 
+bool key_down(const bool* keys, SDL_Scancode key) { return keys != nullptr && keys[key]; }
+
+// The menu keys held now (MenuKey bits).
+uint8_t menu_keys(const bool* keys) {
+    const bool shift = key_down(keys, SDL_SCANCODE_LSHIFT) || key_down(keys, SDL_SCANCODE_RSHIFT);
+    uint8_t held = 0;
+    if (key_down(keys, SDL_SCANCODE_RETURN) || key_down(keys, SDL_SCANCODE_KP_ENTER) ||
+        key_down(keys, SDL_SCANCODE_SPACE)) held |= MENU_KEY_CHOOSE;
+    if (key_down(keys, SDL_SCANCODE_ESCAPE) || key_down(keys, SDL_SCANCODE_BACKSPACE)) held |= MENU_KEY_BACK;
+    if (key_down(keys, SDL_SCANCODE_PAGEUP) || (shift && key_down(keys, SDL_SCANCODE_TAB))) held |= MENU_KEY_TAB_PREV;
+    if (key_down(keys, SDL_SCANCODE_PAGEDOWN) || (!shift && key_down(keys, SDL_SCANCODE_TAB))) held |= MENU_KEY_TAB_NEXT;
+    return held;
+}
+
+bool is_menu_key(int key) {
+    switch (key) {
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE: case SDL_SCANCODE_TAB:
+        case SDL_SCANCODE_PAGEUP: case SDL_SCANCODE_PAGEDOWN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// A menu key also bound to a GameCube button (Enter is Start by default) does only its menu job:
+// its button is taken out of what the controller shows while the key is held.
+uint16_t without_menu_keys(uint16_t buttons, const bool* keys) {
+    static constexpr std::pair<int, uint16_t> BUTTONS[] = {
+        {bindings::GC_A, PAD_BUTTON_A}, {bindings::GC_B, PAD_BUTTON_B}, {bindings::GC_X, PAD_BUTTON_X},
+        {bindings::GC_Y, PAD_BUTTON_Y}, {bindings::GC_Z, PAD_TRIGGER_Z}, {bindings::GC_L, PAD_TRIGGER_L},
+        {bindings::GC_R, PAD_TRIGGER_R}, {bindings::GC_START, PAD_BUTTON_START}};
+    for (const auto& [action, bit] : BUTTONS) {
+        const int key = bindings::key(action);
+        if (is_menu_key(key) && key_down(keys, static_cast<SDL_Scancode>(key))) buttons &= ~bit;
+    }
+    return buttons;
+}
+
+const Hit* hit_at(ImVec2 p) {
+    for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it) {
+        if (p.x >= it->min.x && p.x < it->max.x && p.y >= it->min.y && p.y < it->max.y) return &*it;
+    }
+    return nullptr;
+}
+
+void choose_in_dialog() {
+    g_quit = true;
+    g_restart = g_dialog.choice == 0;
+    g_dialog.active = false;
+    close_menu();
+}
+
+// The mouse: pointing at a row chooses it, a click does what A does there (the arrows beside a
+// value step it back or on), a click on a tab opens it, right click goes back, the wheel moves
+// through the list.
+void handle_mouse() {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsMousePosValid(&io.MousePos)) return;
+    const Hit* h = hit_at(io.MousePos);
+    const bool moved = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
+    const bool click = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (g_dialog.active) {
+        if (h != nullptr && h->kind == HitKind::DIALOG_CHOICE) {
+            if (moved || click) g_dialog.choice = h->index;
+            if (click) choose_in_dialog();
+        }
+        return;
+    }
+    if (h != nullptr && moved && h->kind == HitKind::ROW && (!g_in_list || g_row != h->index)) {
+        g_in_list = true;
+        g_row = h->index;
+        g_confirm_quit = false;
+    }
+    g_wheel += io.MouseWheel;
+    for (; g_wheel >= 1.0f; g_wheel -= 1.0f) g_in_list ? move_row(-1) : move_tab(-1);
+    for (; g_wheel <= -1.0f; g_wheel += 1.0f) g_in_list ? move_row(1) : move_tab(1);
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        back();
+        return;
+    }
+    if (!click || h == nullptr) return;
+    switch (h->kind) {
+        case HitKind::TAB:
+            if (h->index == g_tab) {
+                g_in_list = true;
+            } else {
+                g_tab = h->index;
+                g_row = 0;
+                g_in_list = false;
+                g_confirm_quit = false;
+            }
+            break;
+        case HitKind::ROW:
+            if (!g_in_list || g_row != h->index) {
+                g_in_list = true;
+                g_row = h->index;
+                g_confirm_quit = false;
+            }
+            change_value(0);
+            break;
+        case HitKind::ROW_LEFT: change_value(-1); break;
+        case HitKind::ROW_RIGHT: change_value(1); break;
+        case HitKind::TAB_PREV: move_tab(-1); break;
+        case HitKind::TAB_NEXT: move_tab(1); break;
+        case HitKind::SCROLL_UP: g_in_list = true; move_row(-1); break;
+        case HitKind::SCROLL_DOWN: g_in_list = true; move_row(1); break;
+        case HitKind::BACK: back(); break;
+        case HitKind::CLOSE: close_menu(); break;
+        case HitKind::DIALOG_CHOICE: break;
+    }
+}
+
 void handle_pad(const PADStatus& pad) {
-    const uint16_t buttons = pad.button;
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    const uint16_t buttons = without_menu_keys(pad.button, keys);
     const uint16_t pressed = buttons & ~g_previous_buttons;
     g_previous_buttons = buttons;
+    const uint8_t held_keys = menu_keys(keys);
+    const uint8_t pressed_keys = held_keys & ~g_previous_keys;
+    g_previous_keys = held_keys;
 
-    // Directions: the D-pad or the stick, with auto-repeat while held.
+    // Directions: the arrow keys, the D-pad or the stick, with auto-repeat while held.
     int dir = 0;
-    if ((buttons & PAD_BUTTON_UP) || pad.stickY > 50) dir = -1;
-    else if ((buttons & PAD_BUTTON_DOWN) || pad.stickY < -50) dir = 1;
-    else if ((buttons & PAD_BUTTON_LEFT) || pad.stickX < -50) dir = -2;
-    else if ((buttons & PAD_BUTTON_RIGHT) || pad.stickX > 50) dir = 2;
+    if (key_down(keys, SDL_SCANCODE_UP) || (buttons & PAD_BUTTON_UP) || pad.stickY > 50) dir = -1;
+    else if (key_down(keys, SDL_SCANCODE_DOWN) || (buttons & PAD_BUTTON_DOWN) || pad.stickY < -50) dir = 1;
+    else if (key_down(keys, SDL_SCANCODE_LEFT) || (buttons & PAD_BUTTON_LEFT) || pad.stickX < -50) dir = -2;
+    else if (key_down(keys, SDL_SCANCODE_RIGHT) || (buttons & PAD_BUTTON_RIGHT) || pad.stickX > 50) dir = 2;
     // Waiting for a control's new key or button: the menu takes nothing, and what is held when it
     // ends is not a new press.
     if (g_dialog.active) {  // only up/down and A: the dialog cannot be closed otherwise
         if (dir != g_held_direction && (dir == -1 || dir == 1)) g_dialog.choice = dir == -1 ? 0 : 1;
         g_held_direction = dir;
-        if (pressed & PAD_BUTTON_A) {
-            g_quit = true;
-            g_restart = g_dialog.choice == 0;
-            g_dialog.active = false;
-            close_menu();
+        if (pressed & PAD_BUTTON_A) {  // Enter is taken in handle_event
+            choose_in_dialog();
+            return;
         }
+        handle_mouse();
         return;
     }
     if (bindings::capturing() || g_text.target != TextFor::NONE) {
         g_held_direction = dir;
         g_previous_buttons = 0xFFFF;
+        g_previous_keys = 0xFF;
         return;
     }
+    handle_mouse();
+    if (!g_open) return;
     const auto now = std::chrono::steady_clock::now();
     if (dir != g_held_direction) {
         g_held_direction = dir;
@@ -1189,14 +1353,14 @@ void handle_pad(const PADStatus& pad) {
         close_menu();
         return;
     }
-    if (pressed & PAD_TRIGGER_L) move_tab(-1);
-    if (pressed & PAD_TRIGGER_R) move_tab(1);
-    if (pressed & PAD_BUTTON_A) {
+    if ((pressed & PAD_TRIGGER_L) || (pressed_keys & MENU_KEY_TAB_PREV)) move_tab(-1);
+    if ((pressed & PAD_TRIGGER_R) || (pressed_keys & MENU_KEY_TAB_NEXT)) move_tab(1);
+    if ((pressed & PAD_BUTTON_A) || (pressed_keys & MENU_KEY_CHOOSE)) {
         if (!g_in_list) g_in_list = true;
         else change_value(0);
     }
-    if (pressed & PAD_BUTTON_B) back();
-    settle_row();
+    if ((pressed & PAD_BUTTON_B) || (pressed_keys & MENU_KEY_BACK)) back();
+    if (g_open) settle_row();
 }
 
 }  // namespace
@@ -1319,11 +1483,9 @@ void handle_event(const SDL_Event& event) {
         }
         return;
     }
-    if (g_open && bindings::capture_key(static_cast<int>(event.key.scancode))) return;
-    // The menu hotkey is read with the other hotkeys (bindings::update, aurora_host), not here.
-    if (event.key.scancode == SDL_SCANCODE_ESCAPE && g_open) {
-        close_menu();
-    }
+    if (g_open) bindings::capture_key(static_cast<int>(event.key.scancode));
+    // The menu hotkey is read with the other hotkeys (bindings::update, aurora_host), and the
+    // menu's own keys (Esc goes back, ...) once a frame in handle_pad, not here.
 }
 
 void request_open() { g_open_requested = true; }
@@ -1346,7 +1508,9 @@ void open() {
     g_in_list = false;
     g_confirm_quit = false;
     g_previous_buttons = 0xFFFF;  // the buttons that opened it are not presses in the menu
+    g_previous_keys = 0xFF;
     g_held_direction = 0;
+    g_wheel = 0.0f;
 }
 
 void frame(const PADStatus& pad) {
