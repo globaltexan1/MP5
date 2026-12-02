@@ -210,9 +210,16 @@ def main():
     old = folder / "update" / "old"
     old.mkdir(parents=True, exist_ok=True)
     if exe.exists():
+        # An update has already put the running exe there (it cannot be deleted while it runs):
+        # a free name then. setup_screen.cpp empties update/old at the next start.
         target = old / exe.name
-        if target.exists():
-            target.unlink()
+        n = 1
+        while target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                n += 1
+                target = old / f"{exe.stem} ({n}){exe.suffix}"
         exe.rename(target)
     shutil.copy2(built, exe)
     if not a.keep_work:
