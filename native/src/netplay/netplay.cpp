@@ -773,6 +773,11 @@ void check_desync() {
             l.desync_reported = true;
             runtime_log::error("netplay", "DESYNC: game memory differs from player %u's at frame %llu", l.player + 1,
                                static_cast<unsigned long long>(l.hash_frame));
+            // Also where a player's PC keeps it (the console is not saved by a normal install) and
+            // on screen, so a real-network test shows whether the games stayed the same.
+            log_line("DESYNC: game memory differs from player %u's at frame %llu", l.player + 1,
+                     static_cast<unsigned long long>(l.hash_frame));
+            set_message("Out of sync with Player " + std::to_string(l.player + 1));
         }
     }
 }
