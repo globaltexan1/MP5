@@ -6,6 +6,7 @@
 #include <windows.h>
 #endif
 
+#include "build_id.h"
 #include "netplay/lobby.h"
 #include "netplay/netplay.h"
 
@@ -91,15 +92,7 @@ struct Reader {
     std::string str() { const uint8_t n = u8(); std::string s(n, '\0'); take(s.data(), n); return s; }
 };
 
-uint64_t build_id() {
-#ifdef _WIN32
-    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
-    return (uint64_t{nt->FileHeader.TimeDateStamp} << 32) ^ nt->OptionalHeader.SizeOfImage;
-#else
-    return 0;
-#endif
-}
+uint64_t build_id() { return ::build_id::get(); }  // build_id.h: the same on every PC with this release
 
 // ---------------------------------------------------------------- state (g_mutex)
 

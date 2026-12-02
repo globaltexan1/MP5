@@ -41,7 +41,7 @@ def fresh_user(name, keep_card):
     return user
 
 
-def start(name, user, frames, extra, script, more_env=None):
+def start(name, user, frames, extra, script, more_env=None, exe=None):
     env = dict(os.environ)
     env.update({"MP5_FRAME_LOG": "1", "MP5_HASH_RULES": "1", "MP5_HASH_LOG": str(user / "hashes.txt"), "MP5_INPUT_LOG": str(user / "inputs.txt"),
                 **({"MP5_PAGE_HASH_LOG": str(user / "pages.bin")} if os.environ.get("MP5_TEST_PAGE_HASHES") else {}), "MP5_EXIT_AFTER_FRAMES": str(frames),
@@ -54,7 +54,7 @@ def start(name, user, frames, extra, script, more_env=None):
     if script:
         env["MP5_INPUT_SCRIPT"] = str(Path(script).resolve())
     log = open(user / "game.log", "w")
-    command = [str(EXE), "--disc", str(DISC), "--user-folder", str(user), "--watchdog", "30"] + extra
+    command = [str(exe or EXE), "--disc", str(DISC), "--user-folder", str(user), "--watchdog", "30"] + extra
     print(f"[{name}] {' '.join(extra)}", flush=True)
     return subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT), log
 
@@ -79,6 +79,7 @@ def main():
     p.add_argument("--allow-short", action="store_true", help="a game may end early (a player who leaves)")
     p.add_argument("--guest-env", action="append", help="KEY=VALUE for the guest only")
     p.add_argument("--guest-set", action="append", help="key=value in the guest's pc_settings.ini")
+    p.add_argument("--guest-exe", help="another exe for the guests (e.g. one a release kit built)")
     args = p.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     names = ["host", "guest", "guest3", "guest4"][: max(2, min(4, args.players))]
@@ -94,7 +95,7 @@ def main():
     for name in names[1:]:
         time.sleep(1.0)
         script = args.last_guest_script if name == names[-1] and args.last_guest_script else args.guest_script
-        procs.append(start(name, users[name], args.frames, ["--join", f"127.0.0.1:{PORT}"], script, args.guest_env))
+        procs.append(start(name, users[name], args.frames, ["--join", f"127.0.0.1:{PORT}"], script, args.guest_env, args.guest_exe))
     codes = []
     for i, (proc, log) in enumerate(procs):
         try:

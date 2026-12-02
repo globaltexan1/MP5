@@ -6,6 +6,7 @@
 #include <windows.h>
 #endif
 
+#include "build_id.h"
 #include "netplay/netplay.h"
 
 #include "netplay/game_hash.h"
@@ -252,17 +253,8 @@ std::string describe(const sockaddr_storage& a) {
 #endif
 }
 
-// The build every player must run: the program's link stamp and size (each build differs).
-uint64_t build_id() {
-#ifdef _WIN32
-    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    return (uint64_t{nt->FileHeader.TimeDateStamp} << 32) ^ nt->OptionalHeader.SizeOfImage;
-#else
-    return 0;
-#endif
-}
+// The build every player must run (build_id.h: the same on every PC with this release).
+uint64_t build_id() { return ::build_id::get(); }
 
 // ---------------------------------------------------------------- state
 
