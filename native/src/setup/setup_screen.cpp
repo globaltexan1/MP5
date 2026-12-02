@@ -89,12 +89,24 @@ bool run_hidden(const std::wstring& command, const fs::path& log, unsigned long*
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdOutput = startup.hStdError = out;
+    // Everything the command starts (the build's Python, translator and compilers) is in a job
+    // that ends with this program: closing the window during a build leaves nothing running.
+    static const HANDLE job = [] {
+        HANDLE j = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (j != nullptr) SetInformationJobObject(j, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+        return j;
+    }();
     PROCESS_INFORMATION process{};
     std::wstring line = command;
-    const bool started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                        folder().wstring().c_str(), &startup, &process);
+    const bool started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, folder().wstring().c_str(),
+                                        &startup, &process);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (!started) return false;
+    if (job != nullptr) AssignProcessToJobObject(job, process.hProcess);
+    ResumeThread(process.hThread);
     WaitForSingleObject(process.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
