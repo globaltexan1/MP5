@@ -1,0 +1,49 @@
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 6f4caab..75ffffb 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -1,5 +1,9 @@
+ #include "gpu.hpp"
+ 
++#include <cstdlib>
++#include <string_view>
++#include <vector>
++
+ #include <algorithm>
+ #include <atomic>
+ #include <array>
+@@ -1034,7 +1038,10 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+           store_to_cache(key.data(), key.size(), value.data(), value.size(), nullptr);
+         });
+ 
+-    constexpr std::array enableToggles{
++    // MP5_GPU_VALIDATE=1 keeps WebGPU's validation and robustness on in release builds: a test
++    // run then reports what a stricter driver (another vendor's) might not forgive.
++    const bool validate = std::getenv("MP5_GPU_VALIDATE") != nullptr;
++    std::vector<const char*> enableToggles{
+ #if _WIN32
+         "use_dxc",
+ #ifndef NDEBUG
+@@ -1045,6 +1052,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         "skip_validation",
+         "disable_robustness",
+ #endif
++        "__mp5_end_of_optional_toggles__",
+ #ifndef ANDROID
+         "use_user_defined_labels_in_backend",
+ #endif
+@@ -1058,6 +1066,14 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         // https://github.com/TwilitRealm/dusklight/issues/2563
+         "use_spirv_reconvergence_mode",
+     };
++    std::erase_if(enableToggles, [validate](const char* toggle) {
++      const std::string_view t{toggle};
++      return t == "__mp5_end_of_optional_toggles__" ||
++             (validate && (t == "skip_validation" || t == "disable_robustness"));
++    });
++    if (validate) {
++      Log.warn("MP5_GPU_VALIDATE: WebGPU validation and robustness on");
++    }
+     wgpu::DawnTogglesDescriptor togglesDescriptor(wgpu::DawnTogglesDescriptor::Init{
+         .nextInChain = &cacheDescriptor,
+         .enabledToggleCount = enableToggles.size(),

@@ -1,0 +1,15 @@
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+index 3fdc0ee..0e63497 100644
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -7,7 +7,9 @@ inline constexpr bool UseTextureBuffer = true;
+ inline constexpr uint64_t UniformBufferSize = 25165824; // 24 MiB
+ inline constexpr uint64_t VertexBufferSize = 5242880;   // 5 MiB
+ inline constexpr uint64_t IndexBufferSize = 2097152;    // 2 MiB
+-inline constexpr uint64_t StorageBufferSize = 8388608;  // 8 MiB
++// 32 MiB (was 8): Mario Party 5's Card Party (Bonus Mode) pushes ~8.0 MiB of draw data in
++// one frame and aborted on the overflow. Well under WebGPU's 128 MiB storage binding limit.
++inline constexpr uint64_t StorageBufferSize = 33554432; // 32 MiB
+ inline constexpr uint64_t TextureUploadSize = 25165824; // 24 MiB
+ 
+ namespace detail {

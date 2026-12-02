@@ -1,0 +1,12 @@
+{
+  "name": "mp5-lobby",
+  "private": true,
+  "description": "Online lobby for the Mario Party 5 PC build (Cloudflare Worker)",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.170.0"
+  }
+}

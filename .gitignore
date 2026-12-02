@@ -1,0 +1,22 @@
+# Never commit game data or anything made from it.
+extracted/
+build/
+user/
+dist/
+game-data/
+*.iso
+*.gcm
+*.rvz
+*.ciso
+*.gcz
+*.wbfs
+*.dol
+*.rel
+*.mp5state
+
+# Tools
+__pycache__/
+server/lobby/node_modules/
+server/lobby/.wrangler/
+.DS_Store
+Thumbs.db

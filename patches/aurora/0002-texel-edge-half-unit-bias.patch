@@ -1,0 +1,33 @@
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index b4d110e..cfee095 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1506,6 +1506,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+     return fmt::format("tex{}_fixed_uv", texCoordId);
+   };
+ 
++  // The fixed-point coordinates go back to floats with half a fixed-point unit (1/256 texel)
++  // added: a coordinate exactly on a texel edge (a tile edge of a tiled background) then
++  // samples the texel the console's integer math picks, instead of either neighbour by float
++  // rounding (a one-pixel line through MP5's message windows).
+   for (int i = 0; i < info.usedIndStages.size(); ++i) {
+     if (!info.usedIndStages.test(i)) {
+       continue;
+@@ -1519,7 +1523,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+         "\n    // Indirect stage {0}"
+         "\n    let ind{0}_sample_fixed = {2} >> vec2u({3}u, {4}u);"
+         "\n    var t_IndTexCoord{0} = round(255.0 * textureSampleBias(tex{1}, tex{1}_samp, "
+-        "vec2f(ind{0}_sample_fixed) / (ubuf.tex{1}_size_bias.xy * 128.0), ubuf.tex{1}_size_bias.z).abg);",
++        "(vec2f(ind{0}_sample_fixed) + 0.5) / (ubuf.tex{1}_size_bias.xy * 128.0), ubuf.tex{1}_size_bias.z).abg);",
+         i, texMapId, fixedUv, ind_scale_shift(indStage.scaleS), ind_scale_shift(indStage.scaleT));
+   }
+ 
+@@ -1677,7 +1681,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+       fragmentFnPre += "\n    t_TexCoord = (t_TexCoord << vec2u(8u)) >> vec2u(8u);";
+ 
+       if (needsTextureSample && hasBaseTexture) {
+-        fragmentFnPre += fmt::format("\n    var ind{0}_uv = vec2f(t_TexCoord) / (ubuf.tex{1}_size_bias.xy * 128.0);",
++        fragmentFnPre += fmt::format("\n    var ind{0}_uv = (vec2f(t_TexCoord) + 0.5) / (ubuf.tex{1}_size_bias.xy * 128.0);",
+                                      i, underlying(stage.texMapId));
+         uvIn = fmt::format("ind{0}_uv", i);
+       }

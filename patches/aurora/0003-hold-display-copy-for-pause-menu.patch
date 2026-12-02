@@ -1,0 +1,43 @@
+diff --git a/include/aurora/aurora.h b/include/aurora/aurora.h
+index 0f2a02a..d4d28c0 100644
+--- a/include/aurora/aurora.h
++++ b/include/aurora/aurora.h
+@@ -185,6 +185,8 @@ void aurora_set_log_level(AuroraLogLevel level);
+ void aurora_set_pause_on_focus_lost(bool value);
+ void aurora_set_background_input(bool value);
+ void aurora_set_display_mode(AuroraDisplayMode mode);
++// While true, a frame without a display copy shows the last one (a game paused under a menu).
++void aurora_set_hold_display_copy(bool hold);
+ AuroraDisplayMode aurora_get_display_mode();
+ // Refresh rate of the display showing the window in Hz, or 0 when unknown.
+ double aurora_get_display_refresh_rate();
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index d08aa8d..38a31fc 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -486,6 +486,9 @@ bool begin_frame_gx() noexcept {
+ 
+ bool begin_frame() noexcept { return begin_frame_window() && begin_frame_gx(); }
+ 
++// While the game is paused under a menu it draws nothing new: show its last display copy.
++std::atomic_bool g_holdDisplayCopy = false;
++
+ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
+   ZoneScoped;
+ #ifdef AURORA_ENABLE_GX
+@@ -498,7 +501,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
+   // A display copy (the XFB) is what reaches the screen; post-copy EFB draws must not leak in.
+   webgpu::TextureWithSampler presentSource = webgpu::present_source();
+   gfx::TextureHandle displayCopy;
+-  if (gx::g_gxState.displayCopyProduced && gx::g_gxState.displayCopyTexture) {
++  if ((gx::g_gxState.displayCopyProduced || g_holdDisplayCopy.load(std::memory_order_relaxed)) &&
++      gx::g_gxState.displayCopyTexture) {
+     displayCopy = gx::g_gxState.displayCopyTexture;
+     presentSource.texture = displayCopy->texture;
+     presentSource.view = displayCopy->sampleTextureView;
+@@ -899,3 +903,5 @@ void aurora_set_resampler(AuroraSampler sampler) {
+ void aurora_set_timescale(float scale) { aurora::time::set_scale(scale); }
+ 
+ float aurora_get_timescale() { return aurora::time::scale(); }
++
++void aurora_set_hold_display_copy(bool hold) { aurora::g_holdDisplayCopy.store(hold); }

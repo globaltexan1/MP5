@@ -1,0 +1,204 @@
+diff --git a/lib/gfx/presentation.cpp b/lib/gfx/presentation.cpp
+index f5550df..3822665 100644
+--- a/lib/gfx/presentation.cpp
++++ b/lib/gfx/presentation.cpp
+@@ -172,7 +172,9 @@ void wait_until(uint64_t deadlineNanos) noexcept {
+   }
+   const PresentClock::time_point deadline{std::chrono::nanoseconds{deadlineNanos}};
+   // Spin tail covering the waitable timer's wakeup jitter.
+-  constexpr auto SpinWindow = std::chrono::microseconds(400);
++  // 100 us: the high-resolution waitable timer wakes within that, and at 240 presents a second
++  // the former 400 us spun away a tenth of a core.
++  constexpr auto SpinWindow = std::chrono::microseconds(100);
+   auto now = PresentClock::now();
+   if (now >= deadline) {
+     return;
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 136ffb6..68212c1 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -483,6 +483,11 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
+   return vtxSize;
+ }
+ 
++// The vertices last pushed, in ordinary memory: interpolation reads them for its signatures, and
++// the pushed copy is in mapped upload memory (write-combined on D3D12, very slow to read back).
++static const u8* sLastVertSource = nullptr;
++static gfx::Range sLastVertRange{};
++
+ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+                          u32 numIndices) noexcept {
+   auto& state = g_gxState;
+@@ -548,7 +553,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   const uint8_t* vertices = nullptr;
+   uint32_t vtxStride = 0;
+   if (interpolate && vtxCount != 0) {
+-    vertices = gfx::vertex_data(vertRange);
++    vertices = (sLastVertSource != nullptr && vertRange.offset == sLastVertRange.offset &&
++                vertRange.size == sLastVertRange.size)
++                   ? sLastVertSource
++                   : gfx::vertex_data(vertRange);
+     vtxStride = vertRange.size / vtxCount;
+     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
+   }
+@@ -561,7 +569,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
+       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
+       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
+-      const uint8_t* uniformData = gfx::uniform_data(cache.uniformRange);
++      // The CPU copy: the pushed one is in mapped upload memory, slow to read.
++      const uint8_t* uniformData = last_built_uniform();
+       Mat4x4<float> projection;
+       std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
+ 
+@@ -689,6 +698,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
+   const auto vertexData = reader.take(totalVtxBytes);
+   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
++  sLastVertSource = vertexData.data();
++  sLastVertRange = vertRange;
+ 
+   // Try to merge with previous draw call
+   if (canMerge) {
+@@ -969,6 +980,8 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const u32 totalVtxBytes = vtxCount * vtxSize;
+     const auto vertexData = reader.take(totalVtxBytes);
+     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
++    sLastVertSource = vertexData.data();
++    sLastVertRange = vertRange;
+     if (indexCount != 0) {
+       push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
+     }
+diff --git a/lib/gx/frame_interpolation.cpp b/lib/gx/frame_interpolation.cpp
+index bd05bac..53042f9 100644
+--- a/lib/gx/frame_interpolation.cpp
++++ b/lib/gx/frame_interpolation.cpp
+@@ -11,6 +11,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <array>
+ #include <atomic>
+ #include <cmath>
+@@ -25,6 +26,8 @@
+ #include <vector>
+ 
+ namespace aurora::gx {
++const uint8_t* stash_source_uniform(const uint8_t* data, size_t size);
++void reset_source_uniforms();
+ namespace detail {
+ std::atomic_uint32_t g_frameInterpolationFps{0};
+ } // namespace detail
+@@ -96,7 +99,10 @@ private:
+     const unsigned hardware = std::thread::hardware_concurrency();
+     // The caller helps too. Cap the helpers: tasks are short memcpy+math, so dispatch
+     // overhead and memory bandwidth dominate past a few threads.
+-    const unsigned helpers = hardware > 2 ? std::min(hardware - 1, 6u) : 0;
++    unsigned helpers = hardware > 2 ? std::min(hardware - 1, 6u) : 0;
++    if (const char* forced = std::getenv("MP5_INTERP_WORKERS")) {
++      helpers = static_cast<unsigned>(std::atoi(forced));
++    }
+     m_workers.reserve(helpers);
+     for (unsigned i = 0; i < helpers; ++i) {
+       m_workers.emplace_back([this] { worker_loop(); });
+@@ -819,6 +825,7 @@ void begin_frame_interpolation() noexcept {
+   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
+   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
+   s_pendingUniformInterpolations.clear();
++  reset_source_uniforms();
+   s_perspectiveCandidates = 0;
+   s_perspectiveMatchable = 0;
+   s_perspectiveMatches = 0;
+@@ -1450,6 +1457,38 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {
+   snapshot.usedMatrixMask |= addedSlots;
+ }
+ 
++// Per-frame copies of the uniforms that interpolated frames are made from, in ordinary memory
++// (the caller's copy is overwritten by the next draw). Chunks keep the pointers stable; emptied
++// once the frame's interpolation tasks have run.
++constexpr size_t kSourceChunkBytes = 256 * 1024;
++std::vector<std::unique_ptr<uint8_t[]>> s_sourceChunks;
++size_t s_sourceChunk = 0;
++size_t s_sourceUsed = 0;
++
++const uint8_t* stash_source_uniform(const uint8_t* data, size_t size) {
++  if (size > kSourceChunkBytes) {
++    return data;
++  }
++  if (s_sourceChunks.empty() || s_sourceUsed + size > kSourceChunkBytes) {
++    if (!s_sourceChunks.empty()) {
++      ++s_sourceChunk;
++    }
++    if (s_sourceChunk >= s_sourceChunks.size()) {
++      s_sourceChunks.push_back(std::make_unique<uint8_t[]>(kSourceChunkBytes));
++    }
++    s_sourceUsed = 0;
++  }
++  uint8_t* out = s_sourceChunks[s_sourceChunk].get() + s_sourceUsed;
++  std::memcpy(out, data, size);
++  s_sourceUsed += (size + 15) & ~size_t{15};
++  return out;
++}
++
++void reset_source_uniforms() {
++  s_sourceChunk = 0;
++  s_sourceUsed = 0;
++}
++
+ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
+     const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
+     uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept {
+@@ -1519,11 +1558,12 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
+   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
+   if (frame_interpolation_replay_safe() && stageInterpolation &&
+       gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
++    const uint8_t* source = stash_source_uniform(uniformLayout.sourceUniformData, uniformLayout.uniformSize);
+     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
+       auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
+       s_pendingUniformInterpolations.push_back({
+           .currentTransformIndex = currentTransformIndex,
+-          .sourceUniformData = uniformLayout.sourceUniformData,
++          .sourceUniformData = source,
+           .uniformData = interpolatedBuffer.data(),
+           .uniformSize = uniformLayout.uniformSize,
+           .projectionOffset = uniformLayout.projectionOffset,
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index f5df625..494fbf3 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -546,11 +546,18 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+   }
+ }
+ 
++namespace {
++// The CPU copy of the last uniform built. The pushed copy lives in mapped upload memory, which
++// is write-combined on D3D12 and very slow to read back.
++ByteBuffer s_lastUniform;
++} // namespace
++
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+   ZoneScoped;
+-  static ByteBuffer buf;
+-  buf.clear();
+-  fill_uniform(buf, info);
+-  return gfx::push_uniform(buf.data(), buf.size());
++  s_lastUniform.clear();
++  fill_uniform(s_lastUniform, info);
++  return gfx::push_uniform(s_lastUniform.data(), s_lastUniform.size());
+ }
++
++const uint8_t* last_built_uniform() noexcept { return s_lastUniform.data(); }
+ } // namespace aurora::gx
+diff --git a/lib/gx/shader_info.hpp b/lib/gx/shader_info.hpp
+index 24d431b..99b8f2b 100644
+--- a/lib/gx/shader_info.hpp
++++ b/lib/gx/shader_info.hpp
+@@ -5,5 +5,7 @@
+ namespace aurora::gx {
+ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept;
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept;
++// The bytes of the last build_uniform, in ordinary memory (valid until the next call).
++const uint8_t* last_built_uniform() noexcept;
+ u8 color_channel(GXChannelID id) noexcept;
+ }; // namespace aurora::gx

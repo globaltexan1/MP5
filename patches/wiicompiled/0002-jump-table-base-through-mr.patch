@@ -1,0 +1,19 @@
+diff --git a/translator/src/Translator.Core/Disassembly/JumpTableDetector.cs b/translator/src/Translator.Core/Disassembly/JumpTableDetector.cs
+index 6c319c5..1513b1c 100644
+--- a/translator/src/Translator.Core/Disassembly/JumpTableDetector.cs
++++ b/translator/src/Translator.Core/Disassembly/JumpTableDetector.cs
+@@ -200,6 +200,14 @@ internal static class JumpTableDetector
+             }
+ 
+             var mnemonic = ins.Mnemonic;
++            // A copy of the table base (`mr rD, rS`, as CodeWarrior emits for zlib's inflate_blocks):
++            // follow it to the register the lis/addi pair set.
++            if (mnemonic == "mr" && ins.Operands.Count >= 2 && ins.Operands[1] is PpcRegisterOperand copySource)
++            {
++                baseRegister = copySource.Name;
++                continue;
++            }
++
+             if (!haveOffset && mnemonic == "addi" && ins.Operands.Count >= 3 && ins.Operands[1] is PpcRegisterOperand addBase &&
+                 ins.Operands[2] is PpcImmediateOperand addImm)
+             {
