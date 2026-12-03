@@ -129,12 +129,14 @@ int g_first_row = 0;   // the list's first visible row
 
 // Typing in the menu (Online tab: your name, a friend's code). While it is on, the keyboard types
 // and the menu takes no controller input (the keyboard also plays the controller).
-enum class TextFor { NONE, NAME, FRIEND_CODE };
+enum class TextFor { NONE, NAME, FRIEND_CODE, ADDRESS };
 struct TextEntry {
     TextFor target = TextFor::NONE;
     std::string text;
 };
 TextEntry g_text;
+std::string g_address_error;  // why the last "Join by address" did not start ("" = it did)
+std::string g_last_address;   // the last address typed there (offered again)
 
 // The disconnect dialog (show_disconnect): while it is up, the menu shows only it.
 struct Dialog {
@@ -153,6 +155,10 @@ void begin_typing(TextFor target, std::string start) {
 void end_typing(bool keep) {
     if (keep && g_text.target == TextFor::NAME) netplay::lobby::set_name(g_text.text);
     if (keep && g_text.target == TextFor::FRIEND_CODE) netplay::lobby::add_friend(g_text.text);
+    if (keep && g_text.target == TextFor::ADDRESS) {
+        g_last_address = g_text.text;
+        g_address_error = netplay::lobby::join_address(g_text.text);
+    }
     g_text = {};
     SDL_StopTextInput(aurora_get_window());
     g_previous_buttons = 0xFFFF;  // what is held now is not a press
@@ -423,6 +429,16 @@ std::vector<Row> build_rows(Tab tab) {
                          }
                      },
                      "Press A again to start");
+                {
+                    const std::string mine = netplay::lobby::my_addresses();
+                    info("Your addresses", mine.empty() ? std::string("None found") : mine,
+                         "Friends on Tailscale, ZeroTier or your home network can type one of these in \"Join by "
+                         "address\" (the 100.x one for Tailscale). Press A to copy the first.",
+                         [mine] {
+                             const std::string first = mine.substr(0, mine.find_first_of(", "));
+                             if (!first.empty()) SDL_SetClipboardText(first.c_str());
+                         });
+                }
                 info("Close the lobby", "Press A", "Closes the lobby; a friend who joined goes back.",
                      [] { netplay::lobby::close_lobby(); });
                 section(rows, "Everyone plays with your");
@@ -432,7 +448,9 @@ std::vector<Row> build_rows(Tab tab) {
                 break;
             }
             if (v.role == lobby::Role::JOINING || v.role == lobby::Role::JOINED) {
-                section(rows, (v.lobby_host_name + "'s lobby").c_str());
+                const std::string lobby_title = v.lobby_host_name.empty() ? std::string("Joining a lobby")
+                                                                          : v.lobby_host_name + "'s lobby";
+                section(rows, lobby_title.c_str());
                 for (size_t p = 0; p < v.members.size(); ++p) {
                     const auto& m = v.members[p];
                     const bool me = m.code == v.my_code;
@@ -514,6 +532,18 @@ std::vector<Row> build_rows(Tab tab) {
                              : "Type a friend's code (they find theirs below). Players on your home network show up "
                                "by themselves.",
                  [] { begin_typing(TextFor::FRIEND_CODE, ""); });
+            const bool typing_address = g_text.target == TextFor::ADDRESS;
+            info("Join by address",
+                 typing_address ? g_text.text + "_"
+                                : (g_address_error.empty() ? std::string("Type the host's address") : g_address_error),
+                 typing_address
+                     ? "Type the host's address (like 100.101.102.103), Enter to join, Esc to cancel. Ctrl+V pastes."
+                     : "For Tailscale, ZeroTier or a port-forwarded host: join a lobby by the host's address. The host "
+                       "opens a lobby and reads theirs under \"Your addresses\" below.",
+                 [] {
+                     g_address_error.clear();
+                     begin_typing(TextFor::ADDRESS, g_last_address);
+                 });
             section(rows, "You");
             const bool typing_name = g_text.target == TextFor::NAME;
             info("Your name", typing_name ? g_text.text + "_" : v.my_name,
@@ -522,6 +552,16 @@ std::vector<Row> build_rows(Tab tab) {
                  [name = v.my_name] { begin_typing(TextFor::NAME, name); });
             info("Your friend code", v.my_code, "Give this code to friends so they can add you. Press A to copy it.",
                  [code = v.my_code] { SDL_SetClipboardText(code.c_str()); });
+            {
+                const std::string mine = netplay::lobby::my_addresses();
+                info("Your addresses", mine.empty() ? std::string("None found") : mine,
+                     "What a friend types in \"Join by address\" to join your lobby. With Tailscale use the 100.x "
+                     "one (shown first). Press A to copy the first.",
+                     [mine] {
+                         const std::string first = mine.substr(0, mine.find_first_of(", "));
+                         if (!first.empty()) SDL_SetClipboardText(first.c_str());
+                     });
+            }
             info("Online server", v.server_state, "Friends anywhere are found through the online server. If it is "
                  "not reachable, players on your home network still show up.");
             break;
@@ -1461,11 +1501,21 @@ void handle_event(const SDL_Event& event) {
         if (event.type == SDL_EVENT_TEXT_INPUT) {
             for (const char* c = event.text.text; *c != 0; ++c) {
                 const auto ch = static_cast<unsigned char>(*c);
-                if (ch >= 32 && ch < 127 && g_text.text.size() < 20) g_text.text += *c;
+                const size_t most = g_text.target == TextFor::ADDRESS ? 63 : 20;
+                if (ch >= 32 && ch < 127 && g_text.text.size() < most) g_text.text += *c;
             }
         } else if (event.type == SDL_EVENT_KEY_DOWN) {
             const auto key = event.key.scancode;
             if (key == SDL_SCANCODE_BACKSPACE && !g_text.text.empty()) g_text.text.pop_back();
+            if (key == SDL_SCANCODE_V && (event.key.mod & SDL_KMOD_CTRL) != 0) {  // paste
+                if (char* clip = SDL_GetClipboardText()) {
+                    const size_t most = g_text.target == TextFor::ADDRESS ? 63 : 20;
+                    for (const char* c = clip; *c != 0 && g_text.text.size() < most; ++c) {
+                        if (*c >= 32 && *c < 127) g_text.text += *c;
+                    }
+                    SDL_free(clip);
+                }
+            }
             if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER) end_typing(true);
             if (key == SDL_SCANCODE_ESCAPE) end_typing(false);
         }

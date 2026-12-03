@@ -362,6 +362,7 @@ void present_frame() {
     if (std::string title, text; netplay::take_disconnect(title, text)) {
         pc_settings_menu::show_disconnect(title, text);
     }
+    netplay::lobby::test_frame();
     if (std::string options; netplay::lobby::take_restart(options)) {  // an online match starts
         start_again(options);
         g_window_closed = true;

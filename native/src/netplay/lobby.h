@@ -74,6 +74,12 @@ void remove_friend(const std::string& code);
 void host_lobby();
 void close_lobby();
 void join(const std::string& code);  // a player seen on this network with an open lobby
+// Joins the lobby at a typed address: "100.101.102.103" (port 52100), "<ip>:<port>" or a PC name
+// (a Tailscale or ZeroTier address works like a home network). "" when the join began, else why not.
+std::string join_address(const std::string& text);
+// This PC's IPv4 addresses for "Join by address" (Tailscale's 100.x first), and the lobby port when
+// it is not 52100. "" if none.
+std::string my_addresses();
 void leave();
 
 // Host: starts the match (both games restart into the session). False if nobody joined.
@@ -83,6 +89,9 @@ bool start_match();
 // ("--join - --host 52200 --delay 3" or "--host 0 --join 192.168.1.5:52200"). aurora_host polls it
 // each frame and in the menu, then restarts the game.
 bool take_restart(std::string& extra_options);
+
+// Each frame: the MP5_LOBBY_TEST switch (tests only; does nothing without it).
+void test_frame();
 
 // Normalises typed text into a friend code, or "" if it is not one.
 std::string normalise_code(const std::string& text);

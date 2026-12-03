@@ -26,7 +26,9 @@
 #include <mutex>
 #include <random>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
+#include <ctime>
 #include <thread>
 
 #ifdef _WIN32
@@ -60,6 +62,8 @@ constexpr auto CHECK_IN_EVERY = std::chrono::seconds(15);
 constexpr auto CHECK_IN_BUSY = std::chrono::seconds(2);  // while a lobby is open or joining
 constexpr auto INTERNET_SEEN_FOR = std::chrono::seconds(40);
 constexpr auto STUN_EVERY = std::chrono::seconds(25);
+// A join that has heard nothing from the host for this long gives up (with a reason).
+constexpr auto JOIN_GIVE_UP = std::chrono::seconds(20);
 constexpr const wchar_t* DEFAULT_SERVER_HOST = L"mp5-lobby.mp5-lobby.workers.dev";
 constexpr const char* GAME_ID = "mp5";
 
@@ -93,6 +97,51 @@ struct Reader {
 };
 
 uint64_t build_id() { return ::build_id::get(); }  // build_id.h: the same on every PC with this release
+
+// ---------------------------------------------------------------- lobby.log
+// Every step of finding friends, opening a lobby and joining one, with times, appended to
+// <player folder>/Netplay/lobby.log (netplay.log is the match's; it starts over each match). Also
+// in the game log. Kept under ~1 MB: started over when bigger.
+std::mutex g_log_mutex;
+std::FILE* g_log = nullptr;
+
+void open_log() {
+    std::lock_guard lock(g_log_mutex);
+    if (g_log != nullptr) return;
+    std::error_code error;
+    const auto folder = player_folder::path() / "Netplay";
+    std::filesystem::create_directories(folder, error);
+    const auto path = folder / "lobby.log";
+    const bool big = std::filesystem::file_size(path, error) > 1024 * 1024 && !error;
+    g_log = std::fopen(path.string().c_str(), big ? "w" : "a");
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void log_line(const char* format, ...) {
+    char text[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(text, sizeof(text), format, arguments);
+    va_end(arguments);
+    runtime_log::info("online", "%s", text);
+    std::lock_guard lock(g_log_mutex);
+    if (g_log == nullptr) return;
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    std::tm local{};
+    localtime_s(&local, &t);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+    std::fprintf(g_log, "%s.%03d  %s\n", stamp, ms, text);
+    std::fflush(g_log);
+}
+
+long long ms_since(Clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
+}
 
 // ---------------------------------------------------------------- state (g_mutex)
 
@@ -129,6 +178,13 @@ struct State {
     std::string server_state = "Not checked in yet";
     std::string join_via_server;                 // a code to ask the server to join
     bool want_bye = false;
+    bool internet_wake = false;                  // run_internet: check in now (a wake can't be missed)
+    // Joining: when it began, how, and whether the host has been heard at all (lobby.log).
+    Clock::time_point join_started;
+    std::string join_route;                      // "this network", "internet", "address"
+    bool join_heard_host = false;
+    // Hosting: when the server first told us about each player asking to join (lobby.log).
+    std::map<std::string, Clock::time_point> join_asked;
 };
 State g;
 std::mutex g_mutex;
@@ -303,7 +359,7 @@ bool handle_stun(const uint8_t* d, int size) {
             std::snprintf(text, sizeof(text), "%u.%u.%u.%u:%d", d[at + 8] ^ 0x21, d[at + 9] ^ 0x12,
                           d[at + 10] ^ 0xA4, d[at + 11] ^ 0x42, port);
             std::lock_guard lock(g_mutex);
-            if (g.public_address != text) runtime_log::info("online", "internet address of the lobby socket: %s", text);
+            if (g.public_address != text) log_line("internet address of the lobby socket (STUN): %s", text);
             g.public_address = text;
             return true;
         }
@@ -318,6 +374,12 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
     if (r.u32() != MAGIC || r.u16() != VERSION) return;
     const Type type = static_cast<Type>(r.u8());
     std::lock_guard lock(g_mutex);
+    if (g.role == Role::JOINING && !g.join_heard_host && from.sin_addr.s_addr == g.host_address.sin_addr.s_addr) {
+        g.join_heard_host = true;
+        log_line("join: first packet from the host after %lld ms (type %u, from %s:%u; we send to port %u)",
+                 ms_since(g.join_started), static_cast<unsigned>(type), ip_text(from).c_str(), ntohs(from.sin_port),
+                 ntohs(g.host_address.sin_port));
+    }
     switch (type) {
         case PRESENCE: {
             Seen s;
@@ -344,6 +406,7 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
             if (it == g.members.end()) {
                 Writer no(JOIN_REFUSED);
                 if (!same_build) {
+                    log_line("host: refused %s (%s): different build", name.c_str(), code.c_str());
                     no.str("Different version of the game: everyone needs the same update.");
                     send_to(no, from);
                     return;
@@ -355,8 +418,15 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
                 }
                 g.members.push_back({{code, name, -1}, from, Clock::now()});
                 g.notice = name + " joined";
-                runtime_log::info("online", "%s (%s) joined the lobby from %s", name.c_str(), code.c_str(),
-                                  ip_text(from).c_str());
+                const auto asked = g.join_asked.find(code);
+                if (asked != g.join_asked.end()) {
+                    log_line("host: %s (%s) joined from %s:%u, %lld ms after the server told us", name.c_str(),
+                             code.c_str(), ip_text(from).c_str(), ntohs(from.sin_port), ms_since(asked->second));
+                    g.join_asked.erase(asked);
+                } else {
+                    log_line("host: %s (%s) joined from %s:%u (directly)", name.c_str(), code.c_str(),
+                             ip_text(from).c_str(), ntohs(from.sin_port));
+                }
             } else {
                 it->address = from;
                 it->heard = Clock::now();
@@ -368,12 +438,15 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
             if (g.role == Role::JOINING) {
                 g.role = Role::NONE;
                 g.notice = r.str();
+                log_line("join: refused by the host: %s", g.notice.c_str());
             }
             return;
         }
         case LOBBY_STATE: {
             const std::string host_code = r.str(), host_name = r.str();
             if (g.role != Role::JOINING && g.role != Role::JOINED) return;
+            // Joined by address: the host's code is learned from its first answer.
+            if (g.host_code.empty() && g.role == Role::JOINING) g.host_code = host_code;
             if (host_code != g.host_code) return;
             std::vector<MemberEntry> members;
             members.push_back({{host_code, host_name, -1}, from, Clock::now()});
@@ -405,7 +478,11 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
             g.host_name = host_name;
             g.host_address = from;
             g.host_heard = Clock::now();
-            if (g.role == Role::JOINING) g.notice = "Joined " + host_name + "'s lobby";
+            if (g.role == Role::JOINING) {
+                g.notice = "Joined " + host_name + "'s lobby";
+                log_line("join: in %s's lobby after %lld ms (%s, host at %s:%u)", host_name.c_str(),
+                         ms_since(g.join_started), g.join_route.c_str(), ip_text(from).c_str(), ntohs(from.sin_port));
+            }
             g.role = Role::JOINED;
             if (started && !g.restart_pending) {
                 g.restart_pending = true;
@@ -413,8 +490,7 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
                 // internet), from this game's own lobby port (the opening the two share).
                 g.restart_options = "--host 0 --join " + ip_text(from) + ":" + std::to_string(ntohs(from.sin_port)) +
                                     " --bind " + std::to_string(g_port);
-                runtime_log::info("online", "the host started the match: restarting into it (%s)",
-                                  g.restart_options.c_str());
+                log_line("the host started the match: restarting into it (%s)", g.restart_options.c_str());
             }
             return;
         }
@@ -430,7 +506,10 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
             if (g.role == Role::HOSTING) {
                 const auto before = g.members.size();
                 std::erase_if(g.members, [&](auto& m) {
-                    if (m.member.code == code) g.notice = m.member.name + " left";
+                    if (m.member.code == code) {
+                        g.notice = m.member.name + " left";
+                        log_line("host: %s left the lobby", m.member.name.c_str());
+                    }
                     return m.member.code == code;
                 });
                 (void)before;
@@ -438,6 +517,7 @@ void handle(const uint8_t* data, int size, const sockaddr_in& from) {
                 g.role = Role::NONE;
                 g.members.clear();
                 g.notice = g.host_name + " closed the lobby";
+                log_line("%s", g.notice.c_str());
             }
             return;
         }
@@ -484,7 +564,10 @@ void run() {
                 if (g.role == Role::HOSTING) {
                     std::erase_if(g.members, [&](auto& m) {
                         const bool gone = now - m.heard > MEMBER_GONE_AFTER;
-                        if (gone) g.notice = m.member.name + " lost the connection";
+                        if (gone) {
+                            g.notice = m.member.name + " lost the connection";
+                            log_line("host: %s lost the connection (nothing for 8 s)", m.member.name.c_str());
+                        }
                         return gone;
                     });
                     const Writer state = lobby_state_locked(g.restart_pending);
@@ -499,6 +582,18 @@ void run() {
                         g.role = Role::NONE;
                         g.members.clear();
                         g.notice = "Lost the connection to " + g.host_name;
+                        log_line("%s (nothing for 8 s)", g.notice.c_str());
+                    } else if (g.role == Role::JOINING && now - g.join_started > JOIN_GIVE_UP) {
+                        g.role = Role::NONE;
+                        g.members.clear();
+                        const std::string who = g.host_name.empty() ? ip_text(g.host_address) : g.host_name;
+                        g.notice = g.join_heard_host
+                                       ? "Could not join " + who + "'s lobby: the host stopped answering"
+                                       : "Could not reach " + who + "'s lobby (no answer in 20 s)";
+                        log_line("join: gave up after %lld ms (%s): %s; sent to %s:%u", ms_since(g.join_started),
+                                 g.join_route.c_str(), g.join_heard_host ? "heard the host, never got the lobby"
+                                                                         : "not a single packet from the host",
+                                 ip_text(g.host_address).c_str(), ntohs(g.host_address.sin_port));
                     } else {
                         Writer join(JOIN_REQUEST);
                         join.str(g.code);
@@ -647,15 +742,27 @@ void run_internet() {
             post(L"/v1/bye", body);
             return;
         }
+        const auto hello_at = Clock::now();
         const std::string answer = post(L"/v1/hello", body);
+        const long long hello_ms = ms_since(hello_at);
         const mini_json::Value reply = mini_json::parse(answer);
+        if (hello_ms > 1500) log_line("server: check-in took %lld ms", hello_ms);
         std::vector<sockaddr_in> punch;
         {
             std::lock_guard lock(g_mutex);
+            const std::string before = g.server_state;
             if (reply.kind != mini_json::Value::Kind::OBJECT) {
                 g.server_state = "Online server not reachable";
+                if (before != g.server_state) {
+                    log_line("server: not reachable (%lld ms, answer: %.80s)", hello_ms, answer.c_str());
+                }
             } else {
                 g.server_state = "Connected to the online server";
+                if (before != g.server_state) {
+                    log_line("server: connected (%lld ms); our addresses: internet %s, home %s", hello_ms,
+                             g.public_address.empty() ? "(unknown yet: STUN has not answered)" : g.public_address.c_str(),
+                             local_address().c_str());
+                }
                 const auto now = Clock::now();
                 for (const auto& f : reply["friends"].items) {
                     Seen s;
@@ -681,6 +788,13 @@ void run_internet() {
                     for (const auto& j : reply["joins"].items) {
                         sockaddr_in a{};
                         const std::string where = !j["local"].str().empty() ? j["local"].str() : j["addr"].str();
+                        const std::string jcode = j["code"].str();
+                        if (!g.join_asked.count(jcode)) {
+                            g.join_asked[jcode] = Clock::now();
+                            log_line("host: the server says %s (%s) wants to join, at %s%s", j["name"].str().c_str(),
+                                     jcode.c_str(), where.empty() ? "(no address!)" : where.c_str(),
+                                     j["local"].str().empty() ? "" : " (same home network)");
+                        }
                         if (parse_address(where, a)) punch.push_back(a);
                     }
                 }
@@ -692,6 +806,7 @@ void run_internet() {
             for (int i = 0; i < 3; ++i) send_to(presence_locked(), a);
         }
         if (!join_code.empty()) {
+            const auto join_at = Clock::now();
             const std::string answer2 = post(L"/v1/join", "{\"game\":\"" + std::string(GAME_ID) + "\",\"code\":" +
                                                               mini_json::quote(g.code) + ",\"to\":" +
                                                               mini_json::quote(join_code) + "}");
@@ -703,15 +818,20 @@ void run_internet() {
             const std::string where = !host["local"].str().empty() ? host["local"].str() : host["addr"].str();
             if (host.kind == mini_json::Value::Kind::OBJECT && parse_address(where, a)) {
                 g.host_address = a;  // JOIN_REQUESTs go there (run()), which also punches through
-                runtime_log::info("online", "joining %s over the internet at %s", host["name"].str().c_str(),
-                                  where.c_str());
+                log_line("join: the server answered in %lld ms (%lld ms after Join): host %s at %s%s; we told it "
+                         "our address %s", ms_since(join_at), ms_since(g.join_started), host["name"].str().c_str(),
+                         where.c_str(), host["local"].str().empty() ? "" : " (same home network)",
+                         g.public_address.empty() ? "(unknown: STUN has not answered)" : g.public_address.c_str());
             } else {
                 g.role = Role::NONE;
                 g.notice = "Could not join: " + (j["error"].str().empty() ? std::string("no answer") : j["error"].str());
+                log_line("join: the server refused after %lld ms: %s", ms_since(join_at), g.notice.c_str());
             }
         }
         std::unique_lock lock(g_mutex);
-        g_internet_wake.wait_for(lock, busy ? CHECK_IN_BUSY : CHECK_IN_EVERY);
+        // A wake that came while this thread was talking to the server is kept, not lost.
+        g_internet_wake.wait_for(lock, busy ? CHECK_IN_BUSY : CHECK_IN_EVERY, [] { return g.internet_wake; });
+        g.internet_wake = false;
     }
 }
 #endif
@@ -755,7 +875,9 @@ void start() {
         runtime_log::warning("online", "no free discovery port");
         return;
     }
-    runtime_log::info("online", "online service on UDP port %u: %s (%s)", g_port, g.name.c_str(), g.code.c_str());
+    open_log();
+    log_line("---- online service started on UDP port %u: %s (%s), build %016llx, home address %s", g_port,
+             g.name.c_str(), g.code.c_str(), static_cast<unsigned long long>(build_id()), local_address().c_str());
     std::thread(run).detach();
     std::thread(run_internet).detach();
 #endif
@@ -816,6 +938,10 @@ void host_lobby() {
     g.role = Role::HOSTING;
     g.members.clear();
     g.notice = "Your lobby is open";
+    g.join_asked.clear();
+    log_line("host: lobby opened (internet address %s, home %s)",
+             g.public_address.empty() ? "unknown yet" : g.public_address.c_str(), local_address().c_str());
+    g.internet_wake = true;
     g_internet_wake.notify_all();  // friends see it at once
 }
 
@@ -829,6 +955,7 @@ void close_lobby() {
     g.members.clear();
     g.role = Role::NONE;
     g.notice = "Lobby closed";
+    log_line("host: lobby closed");
 #endif
 }
 
@@ -852,10 +979,115 @@ void join(const std::string& code) {
     g.host_heard = Clock::now();
     g.members.clear();
     g.notice = "Joining " + g.host_name + "'s lobby...";
+    g.join_started = Clock::now();
+    g.join_heard_host = false;
+    g.join_route = internet ? "internet" : "this network";
+    log_line("join: asked to join %s (%s) over %s, sending to %s:%u", g.host_name.c_str(), code.c_str(),
+             g.join_route.c_str(), it->second.seen.address.c_str(), it->second.seen.port);
     if (internet) {  // ask the server (the host learns our address and sends to it too)
         g.join_via_server = code;
+        g.internet_wake = true;
         g_internet_wake.notify_all();
     }
+#endif
+}
+
+std::string join_address(const std::string& typed) {
+#ifdef _WIN32
+    // "100.101.102.103", "100.101.102.103:52101" or a name (Tailscale MagicDNS, a LAN PC's name).
+    std::string text;
+    for (char c : typed) {
+        if (c != ' ') text += c;
+    }
+    std::string host = text;
+    uint16_t port = FIRST_PORT;
+    if (const auto colon = text.rfind(':'); colon != std::string::npos) {
+        host = text.substr(0, colon);
+        const int p = std::atoi(text.c_str() + colon + 1);
+        if (p <= 0 || p > 65535) return "Not an address (the port must be 1-65535)";
+        port = static_cast<uint16_t>(p);
+    }
+    if (host.empty()) return "Type the host's address, like 100.101.102.103";
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    if (inet_pton(AF_INET, host.c_str(), &to.sin_addr) != 1) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* found = nullptr;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) {
+            log_line("join by address: could not find \"%s\"", host.c_str());
+            return "Could not find \"" + host + "\"";
+        }
+        to.sin_addr = reinterpret_cast<sockaddr_in*>(found->ai_addr)->sin_addr;
+        freeaddrinfo(found);
+    }
+    std::lock_guard lock(g_mutex);
+    if (!g.started || g_port == 0) return "Online play is not running";
+    if (g.role != Role::NONE) return "Leave or close your lobby first";
+    g.role = Role::JOINING;
+    g.host_code.clear();  // learned from the host's first answer
+    g.host_name.clear();
+    g.host_address = to;
+    g.host_heard = Clock::now();
+    g.members.clear();
+    g.join_started = Clock::now();
+    g.join_heard_host = false;
+    g.join_route = "address";
+    g.notice = "Joining the lobby at " + ip_text(to) + ":" + std::to_string(port) + "...";
+    log_line("join: asked to join by address \"%s\" -> %s:%u", text.c_str(), ip_text(to).c_str(), port);
+    return "";
+#else
+    (void)typed;
+    return "Not available";
+#endif
+}
+
+std::string my_addresses() {
+#ifdef _WIN32
+    // Every IPv4 address of this PC (Tailscale's 100.x first), with the lobby port. The menu asks
+    // every frame: looked up again at most every 3 s.
+    static std::mutex cache_mutex;
+    static std::string cached;
+    static Clock::time_point cached_at{};
+    {
+        std::lock_guard lock(cache_mutex);
+        if (cached_at != Clock::time_point{} && Clock::now() - cached_at < std::chrono::seconds(3)) return cached;
+    }
+    std::vector<std::string> found;
+    char name[256] = {};
+    if (gethostname(name, sizeof(name)) == 0) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        addrinfo* list = nullptr;
+        if (getaddrinfo(name, nullptr, &hints, &list) == 0) {
+            for (addrinfo* a = list; a != nullptr; a = a->ai_next) {
+                const std::string ip = ip_text(*reinterpret_cast<sockaddr_in*>(a->ai_addr));
+                if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0) continue;
+                if (std::find(found.begin(), found.end(), ip) != found.end()) continue;
+                const uint32_t v = ntohl(reinterpret_cast<sockaddr_in*>(a->ai_addr)->sin_addr.s_addr);
+                const bool tailscale = (v & 0xFFC00000u) == 0x64400000u;  // 100.64.0.0/10
+                if (tailscale) found.insert(found.begin(), ip);
+                else found.push_back(ip);
+            }
+            freeaddrinfo(list);
+        }
+    }
+    std::string text;
+    for (const auto& ip : found) text += (text.empty() ? "" : ", ") + ip;
+    uint16_t port;
+    {
+        std::lock_guard lock(g_mutex);
+        port = g_port;
+    }
+    if (port != 0 && port != FIRST_PORT) text += "  (port " + std::to_string(port) + ")";
+    std::lock_guard lock(cache_mutex);
+    cached = text;
+    cached_at = Clock::now();
+    return text;
+#else
+    return "";
 #endif
 }
 
@@ -869,6 +1101,7 @@ void leave() {
     g.role = Role::NONE;
     g.members.clear();
     g.notice = "You left the lobby";
+    log_line("left the lobby");
 #endif
 }
 
@@ -878,7 +1111,7 @@ bool start_match() {
     g.restart_pending = true;  // the next lobby states say "started"; this game restarts shortly
     g.restart_options = "--join - --host " + std::to_string(g_port) + " --delay " + std::to_string(match_delay());
     for (const auto& m : g.members) g.restart_options += " --peer " + ip_text(m.address) + ":" + std::to_string(ntohs(m.address.sin_port));
-    runtime_log::info("online", "starting the match with %zu player(s): restarting into it", 1 + g.members.size());
+    log_line("host: starting the match with %zu player(s): %s", 1 + g.members.size(), g.restart_options.c_str());
     return true;
 }
 
@@ -886,7 +1119,23 @@ void stop() {
     std::lock_guard lock(g_mutex);
     if (!g.started) return;
     g.want_bye = true;
+    g.internet_wake = true;
     g_internet_wake.notify_all();
+}
+
+void test_frame() {
+    // MP5_LOBBY_TEST=host | join:<address> (tests only): opens a lobby / joins one by address a few
+    // seconds after boot, as if chosen in the Online tab.
+    static const char* test = std::getenv("MP5_LOBBY_TEST");
+    static unsigned frames = 0;
+    if (test == nullptr || *test == 0) return;
+    ++frames;
+    if (frames == 120) start();
+    if (frames == 240 && std::strcmp(test, "host") == 0) host_lobby();
+    if (frames == 360 && std::strncmp(test, "join:", 5) == 0) {
+        const std::string why = join_address(test + 5);
+        if (!why.empty()) log_line("test join by address failed to begin: %s", why.c_str());
+    }
 }
 
 bool take_restart(std::string& extra_options) {
