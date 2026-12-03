@@ -380,6 +380,12 @@ bool screen_frame() {
 }
 
 void restart_for_update() {
+    // Once only. With the PC Settings menu open (the Updates tab), the menu's loop asked for this
+    // and then the frame's own check asked again: two updaters unpacked into update/new at the same
+    // time, got in each other's way, and the update failed (0.1.0-0.1.4).
+    static bool started = false;
+    if (started) return;
+    started = true;
     runtime_log::info("update", "closing to update");
     start_again("--apply-update");
     g_window_closed = true;

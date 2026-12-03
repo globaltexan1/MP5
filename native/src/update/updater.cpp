@@ -12,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -25,6 +26,8 @@ std::mutex g_mutex;
 Status g_status;
 std::string g_download_url;
 std::atomic<bool> g_busy{false};
+std::string g_notice;
+std::chrono::steady_clock::time_point g_notice_at;
 
 std::string repository() {
     if (const char* r = std::getenv("MP5_UPDATE_REPO"); r != nullptr && *r != 0) return r;
@@ -153,6 +156,11 @@ void run_check(bool download_found) {
     } else {
         runtime_log::info("update", "version %s is available (this is %s)", newest.c_str(), compared_version());
         set(State::AVAILABLE);
+        {
+            std::lock_guard lock(g_mutex);
+            g_notice = "Version " + newest + " is available: PC Settings > Updates";
+            g_notice_at = std::chrono::steady_clock::now();
+        }
         if (download_found) run_download();
     }
     g_busy = false;
@@ -186,8 +194,16 @@ void download() {
     }).detach();
 }
 
-void check_at_launch() {
-    if (settings::current().check_updates_at_launch) check(true);
+void check_at_launch(bool download_found) {
+    if (settings::current().check_updates_at_launch) check(download_found);
+}
+
+std::string notice(double* age_seconds) {
+    std::lock_guard lock(g_mutex);
+    if (age_seconds != nullptr) {
+        *age_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_notice_at).count();
+    }
+    return g_notice;
 }
 
 bool ready_to_apply() {

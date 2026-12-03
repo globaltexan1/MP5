@@ -97,7 +97,8 @@ target_link_libraries(mp5_runtime PUBLIC wiicompiled_isa_helpers aurora::core au
                                          aurora::pad aurora::card aurora::thp imgui zstd::libzstd)
 if(WIN32)
     # VirtualAlloc2 and MapViewOfFile3 (guest_memory_windows.cpp), and the crash reports' stack walk.
-    target_link_libraries(mp5_runtime PUBLIC onecore dbghelp psapi winmm winhttp bcrypt ws2_32)
+    target_link_libraries(mp5_runtime PUBLIC onecore dbghelp psapi winmm winhttp bcrypt ws2_32
+                                             ole32 oleaut32 shell32)
 endif()
 
 # An exe: the runtime with a game side (the translated game, or none).

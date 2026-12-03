@@ -39,8 +39,14 @@ void check(bool download);
 // Downloads the version a check found (State::AVAILABLE).
 void download();
 
-// At start: checks when the player wants it (settings), downloading what it finds.
-void check_at_launch();
+// At start: checks when the player wants it (settings). The game only tells the player
+// (download = false: a badge on the Updates tab and a notice); the first-launch setup, which has
+// nothing built yet, downloads what it finds (download = true).
+void check_at_launch(bool download);
+
+// "Version 0.1.5 is available" once a check finds a newer version (age: seconds since), for the
+// on-screen notice; "" before.
+std::string notice(double* age_seconds = nullptr);
 
 // A downloaded update is waiting and the game may close for it now (not in an online match).
 bool ready_to_apply();

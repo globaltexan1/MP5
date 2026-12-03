@@ -26,7 +26,7 @@ INPUT = LIVE / "input.txt"
 STATE_COMMANDS = LIVE / "state.txt"  # save_state.cpp: "save N" / "load N"
 PID = LIVE / "pid.txt"
 LOG = LIVE / "game.log"
-EXE = ROOT / "build" / "native" / "runtime" / "mp5-native.exe"
+EXE = ROOT / "build" / "native" / "runtime" / os.environ.get("MP5_LIVE_EXE", "mp5-native.exe")
 
 
 def pid_alive(pid):

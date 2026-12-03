@@ -11,6 +11,7 @@
 #include "graphics/aurora_host.h"
 #include "graphics/frame_interpolation.h"
 #include "graphics/texture_pack.h"
+#include "netplay/firewall.h"
 #include "netplay/lobby.h"
 #include "netplay/netplay.h"
 #include "netplay/session.h"
@@ -399,6 +400,46 @@ std::vector<Row> build_rows(Tab tab) {
             lobby::start();
             const lobby::View v = lobby::view();
             if (!v.notice.empty()) info("Latest", v.notice, "What happened last in online play.");
+            // Windows Firewall (netplay/firewall.h): on top while it keeps other players out, else
+            // under "You".
+            namespace firewall = netplay::firewall;
+            const firewall::Status fw = firewall::status();
+            const bool fw_problem = fw.state == firewall::State::BLOCKED || fw.state == firewall::State::BLOCK_ALL ||
+                                    fw.state == firewall::State::ASKING || !fw.note.empty();
+            auto firewall_row = [&info, &fw] {
+                std::string help;
+                switch (fw.state) {
+                    case firewall::State::BLOCKED:
+                        help = "Other players cannot reach this game on " + fw.networks +
+                               " networks. Press A, then Yes in Windows' prompt, to allow this game (only its "
+                               "online traffic).";
+                        break;
+                    case firewall::State::BLOCK_ALL:
+                        help = "Windows Firewall blocks all incoming connections on " + fw.networks +
+                               " networks. Untick that in Windows Security > Firewall & network protection.";
+                        break;
+                    case firewall::State::ASKING:
+                        help = "Choose Yes in Windows' prompt (it may be blinking on the taskbar).";
+                        break;
+                    case firewall::State::FIREWALL_OFF:
+                        help = "Windows Firewall is off on this network (or another firewall replaces it).";
+                        break;
+                    case firewall::State::UNKNOWN:
+                        help = "The game could not read Windows Firewall's settings. Press A to allow this game "
+                               "anyway (Windows asks first).";
+                        break;
+                    default:
+                        help = "Windows Firewall lets other players reach this game on " + fw.networks +
+                               " networks.";
+                        break;
+                }
+                if (!fw.note.empty()) help = fw.note + " " + help;
+                const bool can_allow = fw.state == firewall::State::BLOCKED || fw.state == firewall::State::UNKNOWN;
+                info("Windows Firewall", firewall::status_text(fw), help, [can_allow] {
+                    if (can_allow) firewall::allow();
+                });
+            };
+            if (fw_problem) firewall_row();
             auto ping_text = [](int ms) { return ms < 0 ? std::string() : "  -  " + std::to_string(ms) + " ms"; };
             if (v.role == lobby::Role::HOSTING) {
                 section(rows, "Your lobby (open)");
@@ -562,6 +603,7 @@ std::vector<Row> build_rows(Tab tab) {
                          if (!first.empty()) SDL_SetClipboardText(first.c_str());
                      });
             }
+            if (!fw_problem) firewall_row();
             info("Online server", v.server_state, "Friends anywhere are found through the online server. If it is "
                  "not reachable, players on your home network still show up.");
             break;
@@ -740,13 +782,13 @@ std::vector<Row> build_rows(Tab tab) {
                                 "Press A twice", "Press A again to update"});
             }
             rows.push_back({"Check for updates", {}, {}, {},
-                            "Asks GitHub now. When there is a newer version it downloads, and the game closes, "
-                            "updates this folder (your saves and settings stay) and starts again.",
-                            false, [] { updater::check(true); }, "Press A"});
+                            "Asks GitHub now. A newer version shows here with \"Update now\"; nothing downloads "
+                            "until you choose it.",
+                            false, [] { updater::check(false); }, "Press A"});
             rows.push_back({"Check at launch", {"Off", "On"}, [] { return S().check_updates_at_launch ? 1 : 0; },
                             [](int i) { S().check_updates_at_launch = i == 1; },
-                            "Asks GitHub each time the game starts, and updates at once when there is a newer "
-                            "version. Never during an online match."});
+                            "Asks GitHub each time the game starts. A newer version is only shown (a badge on "
+                            "this tab and a notice); you update with \"Update now\"."});
             break;
         }
         case Tab::QUIT: {
@@ -1052,6 +1094,13 @@ void draw_menu() {
         BlueStarPanel(c, 60 + shift, y, 420 + shift, y + 76, sel);
         const ImU32 tab_text = sel ? Rgba(255, 240, 120) : style2() ? Rgba(210, 220, 255) : Rgba(255, 255, 255);
         Text(c, g_bold_font, 44, 240 + shift, y + 38, tab_name(tabs[i]), tab_text, 1);
+        if (tabs[i] == Tab::UPDATES && updater::status().state == updater::State::AVAILABLE) {
+            // A newer version is waiting: a "NEW" badge on the tab's right end.
+            const float bx = 352 + shift, by = y + 14;
+            GradientRounded(c, bx, by, bx + 60, by + 30, 15, Rgba(255, 90, 70), Rgba(210, 40, 40));
+            c.dl->AddRect(c.P(bx, by), c.P(bx + 60, by + 30), Rgba(255, 230, 120), 15 * c.s, 0, 2 * c.s);
+            Text(c, g_bold_font, 22, bx + 30, by + 15, "NEW", Rgba(255, 255, 255), 1);
+        }
     }
     if (!g_in_list) Star(c, 38, 200.0f + g_tab * 92.0f + 38, 26, Rgba(255, 214, 40), Rgba(150, 90, 0));
 
@@ -1584,6 +1633,14 @@ void draw_overlay(double frames_per_second) {
     if (!net_message.empty() && (message.empty() || net_age < age)) {
         message = std::move(net_message);
         age = net_age;
+    }
+    // A newer version found at launch: shown for 8 seconds (not during an online match).
+    double update_age = 0.0;
+    std::string update_message = updater::notice(&update_age);
+    if (!update_message.empty() && update_age < 8.0 && !netplay::session::active() &&
+        (message.empty() || age >= 2.5)) {
+        message = std::move(update_message);
+        age = update_age < 6.0 ? 0.0 : update_age - 5.5;  // fades out like the others
     }
     if (!message.empty() && age < 2.5) {
         const Canvas c = make_canvas();

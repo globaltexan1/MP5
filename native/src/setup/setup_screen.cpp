@@ -248,6 +248,11 @@ bool apply_files(Progress& p) {
     p.line(0, "Update downloaded", size_text(fs::file_size(zip, ec)), 1);
     p.line(1, "Unpacking", "", 2);
     fs::remove_all(unpacked, ec);
+    if (fs::exists(unpacked, ec) && !fs::is_empty(unpacked, ec)) {
+        p.fail("An older unpacked update could not be removed (update\new). Close every copy of the game "
+               "and try again.");
+        return false;
+    }
     fs::create_directories(unpacked, ec);
 #ifdef _WIN32
     wchar_t system[MAX_PATH] = {};
@@ -420,6 +425,10 @@ bool show_failure(const std::string& title, Progress& p) {
 void clean_up_after_update() {
     const fs::path old = folder() / "update" / "old";
     std::error_code ec;
+    // What a failed or stopped update left: unpacked files and a half download (each is done again
+    // from the start next time).
+    fs::remove_all(folder() / "update" / "new", ec);
+    fs::remove(folder() / "update" / "download.zip.part", ec);
     if (!fs::exists(old, ec)) return;
     // The exe that started this one may still be closing: try again for a few seconds.
     std::thread([old] {
@@ -435,7 +444,7 @@ void clean_up_after_update() {
 int run_first_launch() {
     aurora_host::initialize(false);
     pad_input::initialize();
-    updater::check_at_launch();  // a newer release is applied before anything is built
+    updater::check_at_launch(true);  // a newer release is applied before anything is built
     std::error_code ec;
     while (true) {
         // The disc's files are already here (an update, or a build that stopped): build only.
@@ -501,6 +510,15 @@ int run_first_launch() {
 }
 
 int run_apply_update() {
+#ifdef _WIN32
+    // One updater per folder: a second one (an older game asking twice) leaves at once.
+    std::wstring name = L"Local\MP5PC-update-" + std::to_wstring(std::hash<std::wstring>{}(folder().wstring()));
+    HANDLE only = CreateMutexW(nullptr, TRUE, name.c_str());
+    if (only == nullptr || GetLastError() == ERROR_ALREADY_EXISTS) {
+        runtime_log::warning("update", "another updater is already running in this folder");
+        return 0;
+    }
+#endif
     aurora_host::initialize(false);
     pad_input::initialize();
     while (true) {

@@ -23,6 +23,7 @@
 #include "os/host_fiber.h"
 #include "save_state.h"
 #include "graphics/texture_pack.h"
+#include "netplay/firewall.h"
 #include "netplay/netplay.h"
 #include "netplay/session.h"
 #include "runtime_log.h"
@@ -152,6 +153,10 @@ int main(int argc, char** argv) {
         bool apply_update = false;
         std::vector<char*> arguments;
         for (int i = 0; i < argc; ++i) {
+            // The elevated copy the Online tab starts (netplay/firewall.h): the firewall rule only.
+            if (std::strcmp(argv[i], "--firewall-allow") == 0) return netplay::firewall::run_allow();
+        }
+        for (int i = 0; i < argc; ++i) {
             if (std::strcmp(argv[i], "--apply-update") == 0) apply_update = true;
             else arguments.push_back(argv[i]);
         }
@@ -176,7 +181,7 @@ int main(int argc, char** argv) {
         // line win for this run.
         settings::Settings& chosen = settings::current();
         settings::load();
-        updater::check_at_launch();  // Updates tab: a newer release downloads, then the game updates
+        updater::check_at_launch(false);  // a newer release: badge on the Updates tab; the player updates there
         texture_pack::initialize();  // finds a downloaded HD texture pack (loaded at the first frame)
         if (options.resolution_scale_given) chosen.resolution_scale = options.resolution_scale;
         if (options.fullscreen_given) chosen.fullscreen = options.fullscreen;
